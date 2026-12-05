@@ -1,17 +1,18 @@
 use atomic_refcell::{AtomicRefCell, AtomicRefMut};
 use clap_sys::events::{
-    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_IS_LIVE, CLAP_EVENT_MIDI, CLAP_EVENT_MIDI_SYSEX,
-    CLAP_EVENT_NOTE_CHOKE, CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
-    CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END, CLAP_EVENT_PARAM_MOD,
-    CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT, CLAP_NOTE_EXPRESSION_BRIGHTNESS,
-    CLAP_NOTE_EXPRESSION_EXPRESSION, CLAP_NOTE_EXPRESSION_PAN, CLAP_NOTE_EXPRESSION_PRESSURE,
-    CLAP_NOTE_EXPRESSION_TUNING, CLAP_NOTE_EXPRESSION_VIBRATO, CLAP_NOTE_EXPRESSION_VOLUME,
-    CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE,
-    CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE,
-    CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, CLAP_TRANSPORT_IS_WITHIN_PRE_ROLL,
-    clap_event_header, clap_event_midi, clap_event_midi_sysex, clap_event_note,
-    clap_event_note_expression, clap_event_param_gesture, clap_event_param_mod,
-    clap_event_param_value, clap_event_transport, clap_input_events, clap_output_events,
+    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_DONT_RECORD, CLAP_EVENT_IS_LIVE, CLAP_EVENT_MIDI,
+    CLAP_EVENT_MIDI_SYSEX, CLAP_EVENT_NOTE_CHOKE, CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF,
+    CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END,
+    CLAP_EVENT_PARAM_MOD, CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT,
+    CLAP_NOTE_EXPRESSION_BRIGHTNESS, CLAP_NOTE_EXPRESSION_EXPRESSION, CLAP_NOTE_EXPRESSION_PAN,
+    CLAP_NOTE_EXPRESSION_PRESSURE, CLAP_NOTE_EXPRESSION_TUNING, CLAP_NOTE_EXPRESSION_VIBRATO,
+    CLAP_NOTE_EXPRESSION_VOLUME, CLAP_TRANSPORT_HAS_BEATS_TIMELINE,
+    CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
+    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE, CLAP_TRANSPORT_IS_PLAYING,
+    CLAP_TRANSPORT_IS_RECORDING, CLAP_TRANSPORT_IS_WITHIN_PRE_ROLL, clap_event_header,
+    clap_event_midi, clap_event_midi_sysex, clap_event_note, clap_event_note_expression,
+    clap_event_param_gesture, clap_event_param_mod, clap_event_param_value, clap_event_transport,
+    clap_input_events, clap_output_events,
 };
 use clap_sys::ext::audio_ports::{
     CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, CLAP_PORT_MONO, CLAP_PORT_STEREO,
@@ -559,6 +560,11 @@ pub enum OutputParamEvent {
     /// Begin an automation gesture. This must always be sent after sending one or more [`SetValue`]
     /// events.
     EndGesture { param_hash: u32 },
+    /// Report the parameter's current value, which the plugin already changed from its process
+    /// call ([`Wrapper::set_parameter_from_process()`]) when the host's output queue was full.
+    /// Sent flagged `CLAP_EVENT_DONT_RECORD`; the value is read when it is sent and not applied
+    /// again, so a newer host value is never overwritten.
+    ReportValue { param_hash: u32 },
 }
 
 /// Because CLAP has this [`clap_host::request_host_callback()`] function, we don't need to use
@@ -1098,6 +1104,56 @@ impl<P: ClapPlugin> Wrapper<P> {
         result
     }
 
+    /// Applies a parameter value the plugin set from its process call and reports it to the host
+    /// at `time` (`ProcessContext::raw_set_parameter_normalized()`). If the host's queue is full,
+    /// the report waits in the output queue for the next flush or process call. Returns `false`
+    /// for a parameter of another plugin.
+    ///
+    /// # Safety
+    ///
+    /// `out` must be null or valid for the call. Audio thread, inside `process()`.
+    pub(crate) unsafe fn set_parameter_from_process(
+        &self,
+        param: ParamPtr,
+        normalized: f32,
+        out: *const clap_output_events,
+        time: u32,
+    ) -> bool {
+        let Some(&param_hash) = self.param_ptr_to_hash.get(&param) else {
+            return false;
+        };
+        if !normalized.is_finite() {
+            return true;
+        }
+        let sample_rate = self
+            .current_buffer_config
+            .load()
+            .map(|config| config.sample_rate);
+        // SAFETY: The parameter belongs to this plugin, so its Params Arc keeps it alive.
+        let step_count = unsafe { param.step_count() };
+        self.update_plain_value_by_hash(
+            param_hash,
+            ClapParamUpdate::PlainValueSet(clap_plain_from_normalized(normalized, step_count)),
+            sample_rate,
+        );
+        // An earlier report that waits for room goes first, so the host sees values in order.
+        let waiting = self.rejected_parameter_event.borrow().is_some();
+        // SAFETY: The caller guarantees `out`; the parameter is alive as above.
+        let pushed = !waiting
+            && unsafe { out.as_ref() }
+                .is_some_and(|out| unsafe { push_plugin_value(out, time, param_hash, param) });
+        if !pushed {
+            if !self.push_output_event(OutputParamEvent::ReportValue { param_hash }) {
+                crate::nice_debug_assert_failure!(
+                    "Parameter output event queue was full, a value the plugin set will not reach \
+                     the host"
+                );
+            }
+            self.request_parameter_retry();
+        }
+        true
+    }
+
     fn push_output_event(&self, event: OutputParamEvent) -> bool {
         self.output_parameter_events
             .push(QueuedOutputEvent {
@@ -1570,6 +1626,13 @@ impl<P: ClapPlugin> Wrapper<P> {
 
                     unsafe {
                         clap_call! { out=>try_push(out, &event.header) }
+                    }
+                }
+                OutputParamEvent::ReportValue { param_hash } => {
+                    match self.param_by_hash.get(&param_hash) {
+                        // SAFETY: The caller guarantees `out`; the parameter outlives the wrapper.
+                        Some(param) => unsafe { push_plugin_value(out, time, param_hash, *param) },
+                        None => true,
                     }
                 }
             };
@@ -3999,6 +4062,42 @@ pub(super) fn clap_plain_from_normalized(normalized: f32, step_count: Option<usi
     match step_count {
         Some(steps) => (f64::from(normalized) * steps as f64).round(),
         None => f64::from(normalized),
+    }
+}
+
+/// Pushes the current value of `param`, which the plugin changed itself, as a parameter value
+/// event that the host must not record (it follows from another value). Returns whether the
+/// host took it.
+///
+/// # Safety
+///
+/// `out` must be valid for the call, and `param` must be kept alive by the author's Params Arc.
+unsafe fn push_plugin_value(
+    out: &clap_output_events,
+    time: u32,
+    param_hash: u32,
+    param: ParamPtr,
+) -> bool {
+    let event = clap_event_param_value {
+        header: clap_event_header {
+            size: mem::size_of::<clap_event_param_value>() as u32,
+            time,
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            type_: CLAP_EVENT_PARAM_VALUE,
+            flags: CLAP_EVENT_DONT_RECORD,
+        },
+        param_id: param_hash,
+        cookie: std::ptr::null_mut(),
+        port_index: -1,
+        note_id: -1,
+        channel: -1,
+        key: -1,
+        value: unsafe {
+            clap_plain_from_normalized(param.unmodulated_normalized_value(), param.step_count())
+        },
+    };
+    unsafe {
+        clap_call! { out=>try_push(out, &event.header) }
     }
 }
 

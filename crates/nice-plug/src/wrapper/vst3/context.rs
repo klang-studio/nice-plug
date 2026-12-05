@@ -14,7 +14,8 @@ use vst3::{
     Steinberg::{
         Vst::{
             DataEvent, Event, Event_::EventTypes_, IEventList, IEventListTrait,
-            LegacyMIDICCOutEvent, NoteOffEvent, NoteOnEvent, PolyPressureEvent,
+            IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait, LegacyMIDICCOutEvent,
+            NoteOffEvent, NoteOnEvent, PolyPressureEvent,
         },
         kResultOk,
     },
@@ -23,10 +24,9 @@ use vst3::{
 #[cfg(feature = "editor")]
 use vst3::Steinberg::Vst::IComponentHandlerTrait;
 
+use nice_plug_core::params::internals::ParamPtr;
 #[cfg(feature = "editor")]
-use nice_plug_core::{
-    context::gui::GuiContextInner, params::internals::ParamPtr, plugin::PluginState,
-};
+use nice_plug_core::{context::gui::GuiContextInner, plugin::PluginState};
 
 use crate::wrapper::vst3::Vst3Plugin;
 use crate::wrapper::{
@@ -65,6 +65,8 @@ pub(crate) struct WrapperProcessContext<'a, P: Vst3Plugin> {
     pub(super) input_events_guard: AtomicRefMut<'a, VecDeque<PluginNoteEvent<P>>>,
     pub(super) transport: Transport,
     pub(super) host_out_events: Option<ComRef<'a, IEventList>>,
+    /// The host's output parameter changes, for values the plugin sets from `process()`.
+    pub(super) host_out_params: Option<ComRef<'a, IParameterChanges>>,
     // used to clamp out of bounds events to the buffer's length.
     pub(super) total_buffer_len: u32,
     pub(super) current_sample_idx: u32,
@@ -374,6 +376,44 @@ impl<P: Vst3Plugin> ProcessContext<P> for WrapperProcessContext<'_, P> {
 
     fn request_restart(&self) {
         self.inner.request_restart();
+    }
+
+    unsafe fn raw_set_parameter_normalized(&mut self, param: ParamPtr, normalized: f32) -> bool {
+        let Some(&hash) = self.inner.param_ptr_to_hash.get(&param) else {
+            return false;
+        };
+        let sample_rate = self
+            .inner
+            .current_buffer_config
+            .load()
+            .map(|config| config.sample_rate);
+        if self
+            .inner
+            .set_normalized_value_by_hash(hash, normalized, sample_rate)
+            != kResultOk
+        {
+            return true;
+        }
+        // The host passes the processor's output changes on to the controller. VST3 has no
+        // flush to retry in: a host without output changes is not told.
+        if let Some(changes) = &self.host_out_params {
+            let mut queue_index = 0;
+            // SAFETY: The host's list lives through this process call; the parameter belongs to
+            // this plugin, whose Params Arc keeps it alive.
+            unsafe {
+                if let Some(queue) =
+                    ComRef::from_raw(changes.addParameterData(&hash, &mut queue_index))
+                {
+                    let mut point_index = 0;
+                    queue.addPoint(
+                        self.current_sample_idx as i32,
+                        f64::from(param.unmodulated_normalized_value()),
+                        &mut point_index,
+                    );
+                }
+            }
+        }
+        true
     }
 }
 

@@ -4,10 +4,9 @@ use nice_plug_core::context::process::{ProcessContext, SendEventError, Transport
 use nice_plug_core::midi::PluginNoteEvent;
 use nice_plug_core::plugin::Plugin;
 
+use nice_plug_core::params::internals::ParamPtr;
 #[cfg(feature = "editor")]
-use nice_plug_core::{
-    context::gui::GuiContextInner, params::internals::ParamPtr, plugin::PluginState,
-};
+use nice_plug_core::{context::gui::GuiContextInner, plugin::PluginState};
 
 use super::backend::Backend;
 use super::wrapper::{Task, Wrapper};
@@ -103,6 +102,11 @@ impl<P: Plugin, B: Backend<P>> ProcessContext<P> for WrapperProcessContext<'_, P
 
     fn request_restart(&self) {
         // Not relevant for standalone backend
+    }
+
+    unsafe fn raw_set_parameter_normalized(&mut self, param: ParamPtr, normalized: f32) -> bool {
+        // SAFETY: Called from the plugin's process call; the wrapper rejects foreign parameters.
+        unsafe { self.wrapper.set_parameter_from_process(param, normalized) }
     }
 }
 

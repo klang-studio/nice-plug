@@ -405,6 +405,32 @@ impl<P: Plugin, B: Backend<P>> Wrapper<P, B> {
         push_successful
     }
 
+    /// Applies a value the plugin set from its process call. There is no host to tell.
+    ///
+    /// # Safety
+    ///
+    /// Audio thread, inside the plugin's `process()`.
+    pub(crate) unsafe fn set_parameter_from_process(
+        &self,
+        param: ParamPtr,
+        normalized: f32,
+    ) -> bool {
+        if !self.param_ptr_to_id.contains_key(&param) {
+            return false;
+        }
+        // SAFETY: The parameter belongs to this plugin, whose Params Arc keeps it alive.
+        if normalized.is_finite() && unsafe { param._internal_set_normalized_value(normalized) } {
+            unsafe { param._internal_update_smoother(self.buffer_config.sample_rate, false) };
+
+            #[cfg(feature = "editor")]
+            {
+                let task_posted = self.schedule_gui(Task::ParameterValueChanged(param, normalized));
+                crate::nice_debug_assert!(task_posted, "The task queue is full, dropping task...");
+            }
+        }
+        true
+    }
+
     /// Get the plugin's state object, may be called by the plugin's GUI as part of its own preset
     /// management. The wrapper doesn't use these functions and serializes and deserializes directly
     /// the JSON in the relevant plugin API methods instead.
