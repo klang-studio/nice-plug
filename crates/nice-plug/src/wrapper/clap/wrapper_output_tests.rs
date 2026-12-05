@@ -377,3 +377,218 @@ fn successful_restore_supersedes_older_matching_values_but_preserves_gestures_an
     assert!(unsafe { Wrapper::<QueueProbe>::ext_params_get_value(plugin, gain, &mut current) });
     assert_eq!(current, 0.875);
 }
+
+struct CoupledParams {
+    lead: FloatParam,
+    follower: IntParam,
+}
+
+impl Default for CoupledParams {
+    fn default() -> Self {
+        Self {
+            lead: FloatParam::new("Lead", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 }),
+            follower: IntParam::new("Follower", 0, IntRange::Linear { min: 0, max: 4 }),
+        }
+    }
+}
+
+// SAFETY: The pointers refer to parameters owned by the CoupledParams Arc.
+unsafe impl Params for CoupledParams {
+    fn param_map(&self) -> Vec<(String, ParamPtr, String)> {
+        vec![
+            ("lead".into(), self.lead.as_ptr(), String::new()),
+            ("follower".into(), self.follower.as_ptr(), String::new()),
+        ]
+    }
+}
+
+thread_local! {
+    /// What the coupled probe's `set_parameter` calls returned and what it read back.
+    static COUPLED: Cell<(bool, bool, i32)> = const { Cell::new((false, false, 0)) };
+}
+
+/// Moves `follower` to 3 whenever `lead` is above one half, after sending a note at sample 5.
+#[derive(Default)]
+struct CoupledProbe {
+    params: Arc<CoupledParams>,
+    foreign: Arc<CoupledParams>,
+}
+
+impl Plugin for CoupledProbe {
+    const NAME: &'static str = "Coupled parameter test";
+    const VENDOR: &'static str = "klang-studio";
+    const URL: &'static str = "";
+    const EMAIL: &'static str = "";
+    const VERSION: &'static str = "0";
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[];
+    const MIDI_OUTPUT: MidiConfig = MidiConfig::Basic;
+    type Editor = ();
+    type SysExMessage = ();
+    type BackgroundTask = ();
+
+    fn params(&self) -> Arc<dyn Params> {
+        self.params.clone()
+    }
+
+    fn process(
+        &mut self,
+        _: &mut Buffer,
+        _: &mut AuxiliaryBuffers,
+        context: &mut impl ProcessContext<Self>,
+    ) -> ProcessStatus {
+        if self.params.lead.value() > 0.5 && self.params.follower.value() != 3 {
+            let note = NoteEvent::NoteOn {
+                timing: 5,
+                voice_id: VoiceID::Wildcard,
+                channel: Channel::Number(0),
+                key: Key::Number(60),
+                velocity: 1.0,
+            };
+            assert!(context.try_send_event(note).is_ok());
+            let known = context.set_parameter(&self.params.follower, 3);
+            let foreign = context.set_parameter(&self.foreign.follower, 3);
+            COUPLED.set((known, foreign, self.params.follower.value()));
+        }
+        ProcessStatus::Normal
+    }
+}
+
+impl ClapPlugin for CoupledProbe {
+    const CLAP_ID: &'static str = "org.klang-studio.komponist.coupled-test";
+    const CLAP_DESCRIPTION: Option<&'static str> = None;
+    const CLAP_MANUAL_URL: Option<&'static str> = None;
+    const CLAP_SUPPORT_URL: Option<&'static str> = None;
+    const CLAP_FEATURES: &'static [ClapFeature] = &[];
+}
+
+/// Every pushed event as `(time, type, flags, param_id, value)`; parameter values can be refused.
+struct Recorded {
+    events: Vec<(u32, u16, u32, u32, f64)>,
+    reject_parameter_values: bool,
+}
+
+unsafe extern "C" fn record(
+    events: *const clap_output_events,
+    event: *const clap_event_header,
+) -> bool {
+    let output = unsafe { &mut *(*events).ctx.cast::<Recorded>() };
+    let header = unsafe { &*event };
+    let (param_id, value) = if header.type_ == CLAP_EVENT_PARAM_VALUE {
+        if output.reject_parameter_values {
+            return false;
+        }
+        let event = unsafe { &*event.cast::<clap_event_param_value>() };
+        (event.param_id, event.value)
+    } else {
+        (CLAP_INVALID_ID, 0.0)
+    };
+    output
+        .events
+        .push((header.time, header.type_, header.flags, param_id, value));
+    true
+}
+
+#[test]
+fn a_value_the_plugin_sets_while_processing_reaches_the_host_unrecorded() {
+    let host = clap_host {
+        clap_version: clap_sys::version::CLAP_VERSION,
+        host_data: ptr::null_mut(),
+        name: c"Test".as_ptr(),
+        vendor: c"klang-studio".as_ptr(),
+        url: c"".as_ptr(),
+        version: c"1".as_ptr(),
+        get_extension: Some(no_host_extension),
+        request_restart: None,
+        request_process: None,
+        request_callback: None,
+    };
+    let wrapper = unsafe { Wrapper::<CoupledProbe>::new(&host).unwrap() };
+    let plugin = wrapper.clap_plugin.as_ptr();
+    let id =
+        |name| unsafe { Wrapper::<CoupledProbe>::custom_extension_param_id(plugin, name) }.unwrap();
+    let (lead, follower) = (id("lead"), id("follower"));
+    assert!(unsafe { Wrapper::<CoupledProbe>::init(plugin) });
+    assert!(unsafe { Wrapper::<CoupledProbe>::activate(plugin, 48_000.0, 1, 32) });
+    assert!(unsafe { Wrapper::<CoupledProbe>::start_processing(plugin) });
+    let mut output = Recorded {
+        events: Vec::with_capacity(8),
+        reject_parameter_values: false,
+    };
+    let callbacks = clap_output_events {
+        ctx: ptr::from_mut(&mut output).cast(),
+        try_push: Some(record),
+    };
+    let process = clap_process {
+        steady_time: 0,
+        frames_count: 16,
+        transport: ptr::null(),
+        audio_inputs: ptr::null(),
+        audio_outputs: ptr::null_mut(),
+        audio_inputs_count: 0,
+        audio_outputs_count: 0,
+        in_events: ptr::null(),
+        out_events: &callbacks,
+    };
+    let value = |id| {
+        let mut value = f64::NAN;
+        assert!(unsafe { Wrapper::<CoupledProbe>::ext_params_get_value(plugin, id, &mut value) });
+        value
+    };
+
+    // The host moves the lead; the plugin moves the follower in the same block and says so after
+    // the note it already sent, flagged as a value the host must not record.
+    wrapper.update_plain_value_by_hash(lead, ClapParamUpdate::PlainValueSet(0.75), None);
+    assert_ne!(
+        unsafe { Wrapper::<CoupledProbe>::process(plugin, &process) },
+        CLAP_PROCESS_ERROR
+    );
+    assert_eq!(COUPLED.get(), (true, false, 3));
+    assert_eq!(
+        output.events,
+        [
+            (5, CLAP_EVENT_NOTE_ON, 0, CLAP_INVALID_ID, 0.0),
+            (
+                5,
+                CLAP_EVENT_PARAM_VALUE,
+                CLAP_EVENT_DONT_RECORD,
+                follower,
+                3.0
+            ),
+        ]
+    );
+    assert_eq!(value(follower), 3.0);
+    let retry = || wrapper.parameter_retry_requested.load(Ordering::Acquire);
+    assert!(!retry());
+
+    // A full host queue keeps the report. The flush sends the value the parameter has then, a
+    // newer host value included, and does not apply the older one again.
+    output.events.clear();
+    output.reject_parameter_values = true;
+    wrapper.update_plain_value_by_hash(follower, ClapParamUpdate::PlainValueSet(1.0), None);
+    assert_ne!(
+        unsafe { Wrapper::<CoupledProbe>::process(plugin, &process) },
+        CLAP_PROCESS_ERROR
+    );
+    assert_eq!(COUPLED.get().2, 3);
+    assert!(retry(), "the main thread rearms the flush");
+    unsafe {
+        Wrapper::<CoupledProbe>::stop_processing(plugin);
+        Wrapper::<CoupledProbe>::deactivate(plugin);
+    }
+    wrapper.update_plain_value_by_hash(follower, ClapParamUpdate::PlainValueSet(2.0), None);
+    output.events.clear();
+    output.reject_parameter_values = false;
+    unsafe { Wrapper::<CoupledProbe>::ext_params_flush(plugin, ptr::null(), &callbacks) };
+    assert_eq!(
+        output.events,
+        [(
+            0,
+            CLAP_EVENT_PARAM_VALUE,
+            CLAP_EVENT_DONT_RECORD,
+            follower,
+            2.0
+        )]
+    );
+    assert_eq!(value(follower), 2.0);
+    assert!(wrapper.output_parameter_events.is_empty());
+}

@@ -517,6 +517,21 @@ impl<P: ClapPlugin> ProcessContext<P> for WrapperProcessContext<'_, P> {
     fn request_restart(&self) {
         self.wrapper.request_restart();
     }
+
+    unsafe fn raw_set_parameter_normalized(&mut self, param: ParamPtr, normalized: f32) -> bool {
+        // Output events are sorted: the report goes at the slice start or after the last note.
+        let time = self.current_sample_idx.max(self.last_output_time);
+        // SAFETY: `host_out_events` belongs to this process call; the caller passes a live
+        // parameter, and the wrapper rejects one that is not this plugin's.
+        let known = unsafe {
+            self.wrapper
+                .set_parameter_from_process(param, normalized, self.host_out_events, time)
+        };
+        if known {
+            self.last_output_time = time;
+        }
+        known
+    }
 }
 
 #[cfg(feature = "editor")]

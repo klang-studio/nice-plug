@@ -2,6 +2,7 @@
 
 use crate::{
     midi::{MidiConfig, PluginNoteEvent},
+    params::{Param, internals::ParamPtr},
     plugin::Plugin,
 };
 
@@ -99,10 +100,39 @@ pub trait ProcessContext<P: Plugin> {
     /// modulation when dropping the capacity down to 1.
     fn set_current_voice_capacity(&self, capacity: u32);
 
-    // TODO: Add this, this works similar to [GuiContext::set_parameter] but it adds the parameter
-    //       change to a queue (or directly to the VST3 plugin's parameter output queues) instead of
-    //       using main thread host automation (and all the locks involved there).
-    // fn set_parameter<P: Param>(&self, param: &P, value: P::Plain);
+    /// Change a parameter from the audio thread and report the new value to the host. This is for
+    /// a change the plugin makes itself, for example a parameter that another parameter moves.
+    /// The value applies at once, so the parameter's `value()` returns it right after this call.
+    /// The host learns it in the same process call: CLAP gets a `CLAP_EVENT_PARAM_VALUE` output
+    /// event without a gesture, flagged `CLAP_EVENT_DONT_RECORD` (the change follows from another
+    /// value, so automating both would conflict); VST3 gets an output parameter change.
+    ///
+    /// Returns `false` if `param` does not belong to this plugin. A full CLAP output queue does
+    /// not lose the report: the wrapper sends the parameter's value as it is then with the next
+    /// flush or process call. Realtime-safe.
+    fn set_parameter<Pa: Param>(&mut self, param: &Pa, value: Pa::Plain) -> bool
+    where
+        Self: Sized,
+    {
+        self.set_parameter_normalized(param, param.preview_normalized(value))
+    }
+
+    /// The same as [`set_parameter()`][Self::set_parameter()], with a normalized value.
+    fn set_parameter_normalized<Pa: Param>(&mut self, param: &Pa, normalized: f32) -> bool
+    where
+        Self: Sized,
+    {
+        // SAFETY: `param` is borrowed, so it is alive; an unknown parameter is rejected.
+        unsafe { self.raw_set_parameter_normalized(param.as_ptr(), normalized) }
+    }
+
+    /// The untyped form of [`set_parameter_normalized()`][Self::set_parameter_normalized()].
+    ///
+    /// # Safety
+    ///
+    /// `param` must point to a live parameter. The wrapper only changes parameters of this
+    /// plugin's [`Params`][crate::params::Params] and returns `false` for any other.
+    unsafe fn raw_set_parameter_normalized(&mut self, param: ParamPtr, normalized: f32) -> bool;
 }
 
 /// An error occurred while sending an event with [`ProcessContext::try_send_event()`].
